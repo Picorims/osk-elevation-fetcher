@@ -1,4 +1,11 @@
-# Copyright (C) 2025 Charly Schmidt aka Picorims<picorims.contact@gmail.com> - MPL-2.0
+# Open Street Kart is an arcade kart game where you race in real life areas reconstructed from Open Street Map.
+# This file is part of the Open Street Kart track building workflow.
+# Copyright (c) 2025 Charly Schmidt aka Picorims<picorims.contact@gmail.com> and Open Street Kart contributors
+
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
 
 import argparse
 import requests
