@@ -1,1 +1,1 @@
-py .\fetch_elevation.py 48.703469 2.177035 48.705889 2.184245 "aster30m" 1
+py .\fetch_elevation.py 48.703469 2.177035 48.705889 2.184245 "aster30m" 30

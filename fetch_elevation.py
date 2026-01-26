@@ -1,6 +1,6 @@
 # Open Street Kart is an arcade kart game where you race in real life areas reconstructed from Open Street Map.
 # This file is part of the Open Street Kart track building workflow.
-# Copyright (c) 2025 Charly Schmidt aka Picorims<picorims.contact@gmail.com> and Open Street Kart contributors
+# Copyright (c) 2025-2026 Charly Schmidt aka Picorims<picorims.contact@gmail.com> and Open Street Kart contributors
 
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
@@ -32,7 +32,6 @@ def fetch_elevation(chunk, dataset):
     url = f"{ENDPOINT}/{dataset}" # https://www.opentopodata.org/api/ (POST request)
     data = {
         "locations": "|".join([f"{lat},{lon}" for lat, lon in chunk]),
-        "interpolation": "nearest"
     }
     results = {}
     try:
@@ -67,10 +66,12 @@ def lat_lon_to_meters(latitude, longitude):
 	#
 	# Length in km of 1° of longitude = 40075 km * cos( latitude ) / 360
 	# =====================================================================
-	return (111320 * latitude, (40075000 * math.cos(latitude) / 360) * longitude)
+	lat_rad = math.radians(latitude)
+	return (111320 * latitude, (40075000 * math.cos(lat_rad) / 360) * longitude)
 def meters_to_lat_lon(meters_lat, meters_lon):
     lat = meters_lat / 111320
-    lon = meters_lon / (40075000 * math.cos(lat) / 360)
+    lat_rad = math.radians(lat)
+    lon = meters_lon / (40075000 * math.cos(lat_rad) / 360)
     return (lat, lon)
 
 
@@ -114,7 +115,7 @@ def main():
     print(f"Split into {len(chunks)} chunks of up to {chunk_size} locations each")
     
     # Parallel fetching
-    max_workers = 10  # Adjust based on the server's capacity
+    max_workers = 4  # Adjust based on the server's capacity
     start_time = datetime.datetime.now()
     completed = 0
     
