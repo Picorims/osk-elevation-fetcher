@@ -8,33 +8,72 @@
 
 
 import argparse
+import math
+import os
 import requests
-import csv
+import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# each elevation is encoded on two bytes (16 bits unsigned int)
 elevation_record = {}
 ENDPOINT = "http://localhost:5000/v1/"
+session = requests.Session() # Using a session is faster, as it can handle pooling.
+
+# https://stackoverflow.com/questions/20955543/python-writing-binary
+def split_number (num):
+    lst = []
+    while num > 0:
+        lst.append(num & 0xFF)
+        num >>= 8
+    return lst[::-1]
 
 def fetch_elevation(chunk, dataset):
+    """Fetch elevation and return a dict of results (thread-safe return instead of global mutation)"""
     url = f"{ENDPOINT}/{dataset}" # https://www.opentopodata.org/api/ (POST request)
     data = {
         "locations": "|".join([f"{lat},{lon}" for lat, lon in chunk]),
+        "interpolation": "nearest"
     }
+    results = {}
     try:
-        response = requests.post(url, data, verify=False)
+        response = session.post(url, data, verify=False)
         response.raise_for_status()
         data = response.json()
         if 'results' in data and data['results'] and len(data['results']) > 0:
             for i, (latitude, longitude) in enumerate(chunk):
                 if i < len(data['results']):
                     elevation = data['results'][i].get('elevation')
-                    elevation_record[(latitude, longitude)] = elevation
+                    results[(latitude, longitude)] = elevation
         else:
-            print(f"No elevation data found for {latitude}, {longitude}")
-            elevation_record[(latitude, longitude)] = None
+            print(f"No elevation data found for chunk")
+            for (latitude, longitude) in chunk:
+                results[(latitude, longitude)] = 0
+            
     except requests.RequestException as e:
-        print(f"Error fetching elevation for {latitude}, {longitude}: {e}")
-        print(response.json())
-        elevation_record[(latitude, longitude)] = None
+        print(f"Error fetching elevation for chunk: {e}")
+        for (latitude, longitude) in chunk:
+            results[(latitude, longitude)] = 0
+    
+    return results
+        
+def lat_lon_to_meters(latitude, longitude):
+	# see: https://stackoverflow.com/questions/639695/how-to-convert-latitude-or-longitude-to-meters
+	# =====================================================================
+	# From Ben on StackOverflow (https://stackoverflow.com/a/39540339):
+	# Given you're looking for a simple formula, this is probably the simplest way
+	# to do it, assuming that the Earth is a sphere with a circumference of 40075 km.
+	#
+	# Length in km of 1° of latitude = always 111.32 km
+	#
+	# Length in km of 1° of longitude = 40075 km * cos( latitude ) / 360
+	# =====================================================================
+	return (111320 * latitude, (40075000 * math.cos(latitude) / 360) * longitude)
+def meters_to_lat_lon(meters_lat, meters_lon):
+    lat = meters_lat / 111320
+    lon = meters_lon / (40075000 * math.cos(lat) / 360)
+    return (lat, lon)
+
+
 
 def main():
     # args
@@ -43,51 +82,94 @@ def main():
     parser.add_argument("longitude_sw", type=float, help="Longitude of the South West BBox location")
     parser.add_argument("latitude_ne", type=float, help="Latitude of the North East BBox location")
     parser.add_argument("longitude_ne", type=float, help="Longitude of the North East BBox location")
-    parser.add_argument("output_file", type=str, help="Path to the output file where elevation data will be saved")
     parser.add_argument("dataset", type=str, help="Dataset to use for fetching elevation data (e.g., 'aster30m')")
     parser.add_argument("resolution_meters", type=int, help="Resolution in meters for the elevation data")
     args = parser.parse_args()
     
-    degrees_step = args.resolution_meters / 111320  # Convert meters to degrees (approximate)
-    print(f"Using a step of {degrees_step} degrees for latitude and longitude based on resolution {args.resolution_meters} meters.")
-    current_lat = args.latitude_sw
-    current_lon = args.longitude_sw
-    count_estimate = int(
-        ((args.latitude_ne - args.latitude_sw) / degrees_step) *
-        ((args.longitude_ne - args.longitude_sw) / degrees_step)
-    )
-    current_count = 0
     
-    chunk_size = 100 # locations per request
-    chunk = []
+    meters_lat_lon_sw = lat_lon_to_meters(args.latitude_sw, args.longitude_sw)
+    meters_lat_lon_ne = lat_lon_to_meters(args.latitude_ne, args.longitude_ne)
+    resolution_meters = args.resolution_meters
+    img_width = int(math.floor((meters_lat_lon_ne[1] - meters_lat_lon_sw[1]) / resolution_meters)) + 1
+    img_height = int(math.floor((meters_lat_lon_ne[0] - meters_lat_lon_sw[0]) / resolution_meters)) + 1
+
     
-    print("starting...")
-    print(f"Estimated number of locations to process: {count_estimate}, progress notified every 1000 locations.")
-    while current_lat <= args.latitude_ne:
-        current_lon = args.longitude_sw
-        while current_lon <= args.longitude_ne:
-            chunk.append((current_lat, current_lon))
-            if len(chunk) >= chunk_size:
-                elevation = fetch_elevation(chunk, args.dataset)
-                chunk.clear()
-            current_lon += degrees_step
-            current_count += 1
-            if current_count % 1000 == 0:
-                print(f"Processed {current_count} locations out of an estimated {count_estimate}.")
-        current_lat += degrees_step
-    print(f"Processing remaining locations ({len(chunk)})...")
-    print(current_count)
-    if len(chunk) > 0:
-        fetch_elevation(chunk, args.dataset)
-                
-    # save to tsv
-    print("saving...")
-    with open(args.output_file, 'w') as file:
-        writer = csv.writer(file, delimiter='\t', lineterminator='\n')
-        for (lat, lon), elevation in elevation_record.items():
-            writer.writerow([lat, lon, elevation])
+    # Pre-generate all coordinates
+    print("Generating coordinates...")
+    all_coords = []
+    current_lat_meters = meters_lat_lon_sw[0]
+    while current_lat_meters <= meters_lat_lon_ne[0]:
+        current_lon_meters = meters_lat_lon_sw[1]
+        while current_lon_meters <= meters_lat_lon_ne[1]:
+            all_coords.append(meters_to_lat_lon(current_lat_meters, current_lon_meters))
+            current_lon_meters += resolution_meters
+        current_lat_meters += resolution_meters
+    
+    print(f"Total locations to process: {len(all_coords)}")
+    print(f"Image dimensions will be approximately: {img_width} x {img_height} pixels")
+    
+    # Split into chunks
+    chunk_size = 1000
+    chunks = [all_coords[i:i + chunk_size] for i in range(0, len(all_coords), chunk_size)]
+    print(f"Split into {len(chunks)} chunks of up to {chunk_size} locations each")
+    
+    # Parallel fetching
+    max_workers = 10  # Adjust based on the server's capacity
+    start_time = datetime.datetime.now()
+    completed = 0
+    
+    print(f"Fetching elevation data with {max_workers} parallel workers...")
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        # Submit all tasks
+        future_to_chunk = {
+            # key: Future, value: chunk
+            executor.submit(fetch_elevation, chunk, args.dataset): chunk 
+            for chunk in chunks
+        }
+        
+        # Collect results as they complete
+        for future in as_completed(future_to_chunk):
+            result = future.result()
+            elevation_record.update(result)  # Merge results into global dict
+            completed += 1
             
-    print("done.")
+            # Progress logging
+            elapsed = (datetime.datetime.now() - start_time).total_seconds()
+            if completed % 5 == 0 or completed == len(chunks):
+                remaining = (elapsed / completed) * (len(chunks) - completed)
+                print(f"Completed {completed}/{len(chunks)} chunks. "
+                      f"Approx. time left: {datetime.timedelta(seconds=int(remaining))}")
+    
+    print(f"Fetched {len(elevation_record)} elevation points")
+                
+    # save to r16 file
+    if not os.path.exists("out"):
+        os.makedirs("out")
+    
+    print("Saving...")
+    
+    # Build elevation array in correct order from all_coords
+    elevation_array = bytearray()
+    for coord in all_coords:
+        elevation = elevation_record.get(coord, 0)
+        if elevation is None or elevation < 0:
+            elevation = 0
+        ints = split_number(int(elevation))
+        if len(ints) == 0:
+            elevation_array.extend([0, 0])
+        elif len(ints) == 1:
+            elevation_array.extend([0, ints[0]])
+        elif len(ints) == 2:
+            elevation_array.extend(ints)
+        else:
+            print(f"Warning: elevation value too large: {elevation}, setting to 0.")
+            elevation_array.extend([0, 0])
+    
+    output_path = os.path.join("out", f"elevation_{args.latitude_sw}_{args.longitude_sw}_{args.latitude_ne}_{args.longitude_ne}_{args.resolution_meters}m_{img_width}w_{img_height}h.r16")
+    with open(output_path, 'wb') as file:
+        file.write(elevation_array)
+            
+    print("Done.")
 
 if __name__ == "__main__":
     main()

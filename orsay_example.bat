@@ -1,1 +1,1 @@
-py .\fetch_elevation.py 48.67906 2.13401 48.72121 2.23580 "../orsay_aster30m.tsv" "aster30m" 1
+py .\fetch_elevation.py 48.67906 2.13401 48.72121 2.23580 "aster30m" 1
